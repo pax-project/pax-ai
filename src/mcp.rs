@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::adapter::ollama::OllamaAdapter;
-use crate::blocking::blocking_with_timeout;
+use crate::blocking::{self, blocking_with_timeout};
 use crate::index::candidates::{CandidateScore, best_first, score_candidates};
 use crate::index::{BuildReport, PaperIndex, PaperVectors, SemanticResults, Similar};
 use crate::port::Embedder;
@@ -42,11 +42,17 @@ use pax_core::{
     SearchOptions, SearchPage, SeedResults, Stats, SyncReport, YearRange,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, Json, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+mod progress;
 
 /// How many results to retrieve per provider, and the filters to apply —
 /// the `pax` CLI's `--limit`/`--all`/`--year`/`--type`/`--lang`.
@@ -916,7 +922,7 @@ impl PaxServer {
                 None => pax_core::default_backup_dir(&self.root),
             };
             let root = self.root.clone();
-            let (mut exported, staged_by_git) = tokio::task::spawn_blocking(move || {
+            let (mut exported, staged_by_git) = blocking::spawn_blocking(move || {
                 pax_core::export_pdfs(&root, &dir)
                     .map(|export| (ExportedPdfs::new(&export), export.staged_by_git))
             })
@@ -969,7 +975,7 @@ impl PaxServer {
     async fn check(&self) -> Result<Json<CheckResults>, String> {
         self.papers_path()?;
         let root = self.root.clone();
-        let mut checked = tokio::task::spawn_blocking(move || {
+        let mut checked = blocking::spawn_blocking(move || {
             pax_core::check_artifacts(&root).map(|checks| CheckResults::new(&checks))
         })
         .await
@@ -1090,7 +1096,7 @@ impl PaxServer {
             (None, false) => None,
         };
         let root = self.root.clone();
-        let reports = tokio::task::spawn_blocking(move || match from {
+        let reports = blocking::spawn_blocking(move || match from {
             Some(dir) => pax_core::sync_library_from(&root, &dir),
             None => pax_core::sync_library(&root),
         })
@@ -1306,7 +1312,7 @@ async fn look_up(
     for batch in lookups.chunks(LOOKUP_CONCURRENCY) {
         let handles: Vec<_> = batch
             .iter()
-            .map(|lookup| tokio::spawn(lookup.clone().run(config.clone())))
+            .map(|lookup| blocking::spawn(lookup.clone().run(config.clone())))
             .collect();
         for (lookup, handle) in batch.iter().zip(handles) {
             let result = handle
@@ -1382,11 +1388,12 @@ impl PaxServer {
     /// `index` with `embedder`, so tests can index offline.
     async fn index_with(&self, embedder: &impl Embedder) -> Result<Json<BuildReport>, String> {
         self.papers_path()?;
-        PaperIndex::open(&self.root)
-            .build(embedder)
-            .await
-            .map(Json)
-            .map_err(|e| e.to_string())
+        let index = PaperIndex::open(&self.root);
+        let built = match progress::index_progress() {
+            Some(progress) => index.build_reporting(embedder, progress).await,
+            None => index.build(embedder).await,
+        };
+        built.map(Json).map_err(|e| e.to_string())
     }
 
     /// `semantic_search` with `embedder`, so tests can search offline.
@@ -1600,6 +1607,25 @@ async fn rank_merged<'a>(
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for PaxServer {
+    /// Runs the tool with pax-core's progress events in scope, sent as
+    /// progress notifications when the client gave a progress token
+    /// ([`progress`]), with `index`'s own; the result goes out once they
+    /// all have.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let forwarder = progress::Forwarder::start(&context);
+        let call = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context));
+        let Some(forwarder) = forwarder else {
+            return call.await;
+        };
+        forwarder.run(call).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("pax-mcp", env!("CARGO_PKG_VERSION")))
@@ -2600,6 +2626,103 @@ mod tests {
         assert!(bad_references.contains("dijkstra1968"), "{bad_references}");
         assert!(!root.join("research/search-log.jsonl").exists());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A client that keeps every progress notification's message.
+    #[derive(Default)]
+    struct ProgressClient(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl rmcp::ClientHandler for ProgressClient {
+        async fn on_progress(
+            &self,
+            params: rmcp::model::ProgressNotificationParam,
+            _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+        ) {
+            self.0.lock().unwrap().extend(params.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_with_a_progress_token_is_sent_its_progress() {
+        use rmcp::ServiceExt;
+        use rmcp::model::{ClientRequest, Request};
+        use rmcp::service::PeerRequestOptions;
+
+        let root = library_with_two_papers("citations-progress");
+        let server = PaxServer::new(root.clone(), Config::default());
+        let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let running = server.serve(server_end).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ProgressClient::default();
+        let messages = client.0.clone();
+        let client = client.serve(client_end).await.unwrap();
+
+        // Offline seeds, as in the test below: no provider is asked.
+        let arguments = serde_json::json!({ "references": ["hewitt1973", "dijkstra1968"] });
+        let call = CallToolRequestParams::new("refs")
+            .with_arguments(arguments.as_object().unwrap().clone());
+        client
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(Request::new(call)),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap()
+            .await_response()
+            .await
+            .unwrap();
+        // Sent before the response; the client may still be handling them.
+        for _ in 0..100 {
+            if messages.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let messages = messages.lock().unwrap().clone();
+        assert_eq!(messages[0], "seed 1 of 2: hewitt1973");
+        assert_eq!(messages[1], "seed 2 of 2: dijkstra1968");
+        assert!(messages[2].starts_with("seed 2 of 2: ") && messages[2].contains("dijkstra1968"));
+        assert_eq!(messages.len(), 3, "{messages:?}");
+
+        // index's own progress shares the call's notifications. Its papers
+        // have no PDF, so only the title + venue is embedded (or fails to
+        // be, without Ollama): either way each paper is announced.
+        let messages = client.service().0.clone();
+        messages.lock().unwrap().clear();
+        client
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(Request::new(CallToolRequestParams::new("index"))),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap()
+            .await_response()
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let announced = messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.contains("] indexing "))
+                .count();
+            if announced >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let messages = messages.lock().unwrap().clone();
+        let announced: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.contains("] indexing "))
+            .map(|m| &m[..6])
+            .collect();
+        assert_eq!(announced, ["[1/2] ", "[2/2] "], "{messages:?}");
+
+        client.cancel().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
