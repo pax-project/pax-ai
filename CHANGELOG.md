@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/pax-project/pax-ai/compare/v0.2.0...v0.3.0) - 2026-11-29
+
+### Features
+
+- *(mcp)* progress notifications while a tool runs, index included ([#83](https://github.com/pax-project/pax-ai/pull/83))
+
 ## [0.2.0](https://github.com/pax-project/pax-ai/compare/v0.1.0...v0.2.0) - 2026-11-22
 
 ### Features
