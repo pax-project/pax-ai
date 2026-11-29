@@ -15,6 +15,7 @@ pub mod store;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use pax_core::{Exclusions, Library, Paper, PaxError, ResolvedArtifact};
@@ -81,6 +82,45 @@ pub enum PaperStatus {
     Failed { reason: String },
 }
 
+/// What [`PaperIndex::build_reporting`] is doing, for a caller to show
+/// while it runs (pax-mcp sends it as MCP progress). A paper's steps come
+/// between its `PaperStarted` and `PaperFinished`; one whose stored entries
+/// are reused has none.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum IndexProgress {
+    /// The `index`-th (from 0) of the `count` declared papers.
+    PaperStarted {
+        index: usize,
+        count: usize,
+        citation_key: String,
+    },
+    /// Its PDF is being resolved and its text layer extracted.
+    Extracting { citation_key: String },
+    /// OCR has read `read` of the scan's `pages` pages.
+    OcrPage {
+        citation_key: String,
+        read: usize,
+        pages: usize,
+    },
+    /// `embedded` of its `chunks` full-text chunks are embedded.
+    Embedded {
+        citation_key: String,
+        embedded: usize,
+        chunks: usize,
+    },
+    PaperFinished {
+        index: usize,
+        count: usize,
+        citation_key: String,
+        status: PaperStatus,
+    },
+}
+
+/// Where [`PaperIndex::build_reporting`] sends its [`IndexProgress`]:
+/// called from the build's task and, for OCR pages, from the blocking pool.
+pub type ProgressFn = Arc<dyn Fn(&IndexProgress) + Send + Sync>;
+
 /// A paper's vector set: title + venue first, then full-text chunks if
 /// indexed. `fallback` is set when it has no full-text chunks; `chunks` is
 /// empty when the paper isn't indexed at all (for this model).
@@ -113,13 +153,41 @@ impl PaperIndex {
     /// blocking pool, each with a timeout, so this must run on a tokio
     /// runtime.
     pub async fn build(&self, embedder: &impl Embedder) -> Result<BuildReport, PaxError> {
+        self.build_reporting(embedder, Arc::new(|_: &IndexProgress| {}))
+            .await
+    }
+
+    /// [`build`](Self::build), sending `progress` what it's doing as it
+    /// goes ([`IndexProgress`]), so a long first build doesn't look hung.
+    pub async fn build_reporting(
+        &self,
+        embedder: &impl Embedder,
+        progress: ProgressFn,
+    ) -> Result<BuildReport, PaxError> {
         let library = Library::load(&pax_core::nix::papers_path(&self.root))?;
         let model_id = embedder.model_id();
         let mut keep = HashSet::new();
-        let mut papers = Vec::with_capacity(library.papers().len());
-        for paper in library.papers() {
+        let count = library.papers().len();
+        let mut papers = Vec::with_capacity(count);
+        for (index, paper) in library.papers().iter().enumerate() {
+            let citation_key = &paper.local.citation_key;
+            progress(&IndexProgress::PaperStarted {
+                index,
+                count,
+                citation_key: citation_key.clone(),
+            });
             let keys = PaperKeys::of(paper, model_id);
-            let status = self.build_paper(embedder, paper, &keys).await;
+            let report = Report {
+                progress: &progress,
+                citation_key,
+            };
+            let status = self.build_paper(embedder, paper, &keys, &report).await;
+            progress(&IndexProgress::PaperFinished {
+                index,
+                count,
+                citation_key: citation_key.clone(),
+                status: status.clone(),
+            });
             keep.insert(keys.title_venue);
             keep.extend(keys.full_text);
             papers.push(PaperReport {
@@ -185,6 +253,7 @@ impl PaperIndex {
         embedder: &impl Embedder,
         paper: &Paper,
         keys: &PaperKeys,
+        report: &Report<'_>,
     ) -> PaperStatus {
         if self.store.get(&keys.title_venue).is_none() {
             match embed_documents(embedder, &[keys.title_venue_text.as_str()]).await {
@@ -210,7 +279,8 @@ impl PaperIndex {
                 ocr: entry.ocr,
             };
         }
-        let (chunks, ocr) = match self.full_text_chunks(&paper.local.citation_key).await {
+        report.send(|citation_key| IndexProgress::Extracting { citation_key });
+        let (chunks, ocr) = match self.full_text_chunks(report).await {
             Ok(text) => text,
             Err(reason) => return PaperStatus::Fallback { reason },
         };
@@ -218,7 +288,14 @@ impl PaperIndex {
         for batch in chunks.chunks(EMBED_BATCH) {
             let texts: Vec<&str> = batch.iter().map(|c| c.text.as_str()).collect();
             match embed_documents(embedder, &texts).await {
-                Ok(embedded) => stored.extend(embedded),
+                Ok(embedded) => {
+                    stored.extend(embedded);
+                    report.send(|citation_key| IndexProgress::Embedded {
+                        citation_key,
+                        embedded: stored.len(),
+                        chunks: chunks.len(),
+                    });
+                }
                 Err(e) => {
                     return PaperStatus::Fallback {
                         reason: format!("embedding the full text failed: {e}"),
@@ -242,9 +319,9 @@ impl PaperIndex {
     /// no text to embed.
     async fn full_text_chunks(
         &self,
-        citation_key: &str,
+        report: &Report<'_>,
     ) -> Result<(Vec<chunk::Chunk>, bool), String> {
-        let (key, root) = (citation_key.to_string(), self.root.clone());
+        let (key, root) = (report.citation_key.to_string(), self.root.clone());
         let resolved = blocking_with_timeout(RESOLVE_TIMEOUT, move || {
             pax_core::resolve_artifact_path(&key, &root)
         })
@@ -263,7 +340,7 @@ impl PaperIndex {
             Err(PaxError::LocalArtifactMissing(_)) => return Err(LOCAL_MISSING.to_string()),
             Err(e) => return Err(format!("the PDF couldn't be resolved: {e}")),
         };
-        let (text, ocr) = pdf_text(pdf).await?;
+        let (text, ocr) = pdf_text(pdf, report.ocr_pages()).await?;
         let chunks = chunk::chunk(&text);
         if chunks.is_empty() {
             return Err(extract::ExtractError::Empty.to_string());
@@ -272,12 +349,39 @@ impl PaperIndex {
     }
 }
 
+/// One paper's [`IndexProgress`] sender.
+struct Report<'a> {
+    progress: &'a ProgressFn,
+    citation_key: &'a str,
+}
+
+impl Report<'_> {
+    fn send(&self, event: impl FnOnce(String) -> IndexProgress) {
+        (self.progress)(&event(self.citation_key.to_string()));
+    }
+
+    /// OCR's `page_read`, owned so it can go onto the blocking pool.
+    fn ocr_pages(&self) -> OcrPages {
+        let (progress, citation_key) = (self.progress.clone(), self.citation_key.to_string());
+        Arc::new(move |read, pages| {
+            progress(&IndexProgress::OcrPage {
+                citation_key: citation_key.clone(),
+                read,
+                pages,
+            })
+        })
+    }
+}
+
+/// Called with `(read, pages)` as OCR reads each page.
+type OcrPages = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
 /// A PDF's text, and whether it came from OCR: its text layer, unless it
 /// has none or only a sparse one ([`extract::is_sparse`]), when OCR reads
 /// it instead. With no text layer, an OCR failure or timeout is the
 /// fallback reason; with a sparse one, the text layer is kept, as it was
 /// before OCR, and so is a sparse layer OCR reads less text from.
-async fn pdf_text(pdf: PathBuf) -> Result<(String, bool), String> {
+async fn pdf_text(pdf: PathBuf, ocr_pages: OcrPages) -> Result<(String, bool), String> {
     let layer_pdf = pdf.clone();
     let layer = blocking_with_timeout(EXTRACT_TIMEOUT, move || {
         let text = extract::extract_text(&layer_pdf)?;
@@ -296,11 +400,11 @@ async fn pdf_text(pdf: PathBuf) -> Result<(String, bool), String> {
     })?;
     match layer {
         Ok((text, false)) => Ok((text, false)),
-        Ok((text, true)) => match ocr_text(pdf).await {
+        Ok((text, true)) => match ocr_text(pdf, ocr_pages).await {
             Ok(read) if non_whitespace(&read) > non_whitespace(&text) => Ok((read, true)),
             _ => Ok((text, false)),
         },
-        Err(extract::ExtractError::Empty) => ocr_text(pdf)
+        Err(extract::ExtractError::Empty) => ocr_text(pdf, ocr_pages)
             .await
             .map(|read| (read, true))
             .map_err(|reason| format!("the PDF has no text layer, and {reason}")),
@@ -310,12 +414,14 @@ async fn pdf_text(pdf: PathBuf) -> Result<(String, bool), String> {
 
 /// `extract::ocr_text` on the blocking pool, within `OCR_TIMEOUT`; the
 /// reason it gave no text.
-async fn ocr_text(pdf: PathBuf) -> Result<String, String> {
-    blocking_with_timeout(OCR_TIMEOUT, move || extract::ocr_text(&pdf))
-        .await
-        .map_err(|e| format!("OCR failed: {e}"))?
-        .ok_or_else(|| format!("OCR didn't finish within {}s", OCR_TIMEOUT.as_secs()))?
-        .map_err(|e| format!("OCR failed: {e}"))
+async fn ocr_text(pdf: PathBuf, ocr_pages: OcrPages) -> Result<String, String> {
+    blocking_with_timeout(OCR_TIMEOUT, move || {
+        extract::ocr_text_reporting(&pdf, &|read, pages| ocr_pages(read, pages))
+    })
+    .await
+    .map_err(|e| format!("OCR failed: {e}"))?
+    .ok_or_else(|| format!("OCR didn't finish within {}s", OCR_TIMEOUT.as_secs()))?
+    .map_err(|e| format!("OCR failed: {e}"))
 }
 
 fn non_whitespace(text: &str) -> usize {
@@ -663,6 +769,48 @@ pub(crate) mod tests {
         fs::read_dir(root.join("research/.pax-ai/embeddings"))
             .map(|dir| dir.count())
             .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn each_paper_is_reported_from_start_to_finish() {
+        let scratch = library(
+            "progress",
+            &[
+                paper("a2020", "Attention", Some("NeurIPS"), None),
+                paper("b2020", "Bert", None, None),
+            ],
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let progress: ProgressFn =
+            Arc::new(move |p: &IndexProgress| recorded.lock().unwrap().push(p.clone()));
+        PaperIndex::open(&scratch.0)
+            .build_reporting(&FakeEmbedder::new(), progress)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let started = |index: usize, key: &str| IndexProgress::PaperStarted {
+            index,
+            count: 2,
+            citation_key: key.into(),
+        };
+        let finished = |index: usize, key: &str| IndexProgress::PaperFinished {
+            index,
+            count: 2,
+            citation_key: key.into(),
+            status: PaperStatus::Fallback {
+                reason: NO_SOURCE_URL.to_string(),
+            },
+        };
+        assert_eq!(
+            seen,
+            [
+                started(0, "a2020"),
+                finished(0, "a2020"),
+                started(1, "b2020"),
+                finished(1, "b2020"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1121,7 +1269,7 @@ pub(crate) mod tests {
             "scan.pdf",
             &image_only_pdf("index-ocr", &lines).unwrap(),
         );
-        let (text, ocr) = pdf_text(scan).await.unwrap();
+        let (text, ocr) = pdf_text(scan, Arc::new(|_, _| {})).await.unwrap();
         assert!(ocr);
         assert!(text.contains("no text layer at all"), "{text}");
 
@@ -1135,7 +1283,7 @@ pub(crate) mod tests {
             "typed.pdf",
             &extract::tests::pdf_with_lines(&page),
         );
-        let (text, ocr) = pdf_text(typed).await.unwrap();
+        let (text, ocr) = pdf_text(typed, Arc::new(|_, _| {})).await.unwrap();
         assert!(!ocr);
         assert_eq!(text, page.join("\n"));
     }
@@ -1153,7 +1301,7 @@ pub(crate) mod tests {
             "blank.pdf",
             &image_only_pdf("index-ocr-blank", &[]).unwrap(),
         );
-        let reason = pdf_text(blank).await.unwrap_err();
+        let reason = pdf_text(blank, Arc::new(|_, _| {})).await.unwrap_err();
         assert!(
             reason.starts_with("the PDF has no text layer, and OCR failed"),
             "{reason}"

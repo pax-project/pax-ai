@@ -144,7 +144,16 @@ pub fn is_sparse(text: &str, pages: usize) -> bool {
 /// in parallel up to `available_parallelism`. The text is cleaned and its
 /// references section stripped as [`extract_text`]'s is.
 pub fn ocr_text(pdf: &Path) -> Result<String, ExtractError> {
-    ocr_text_with(&OcrTools::default(), pdf)
+    ocr_text_reporting(pdf, &|_, _| {})
+}
+
+/// [`ocr_text`], calling `page_read(read, pages)` as each page is read, from
+/// whichever thread read it, so a long scan can report how far it got.
+pub fn ocr_text_reporting(
+    pdf: &Path,
+    page_read: &(dyn Fn(usize, usize) + Sync),
+) -> Result<String, ExtractError> {
+    ocr_text_with(&OcrTools::default(), pdf, page_read)
 }
 
 /// The binaries the OCR path runs, replaceable in tests.
@@ -164,7 +173,11 @@ impl Default for OcrTools<'_> {
     }
 }
 
-fn ocr_text_with(tools: &OcrTools, pdf: &Path) -> Result<String, ExtractError> {
+fn ocr_text_with(
+    tools: &OcrTools,
+    pdf: &Path,
+    page_read: &(dyn Fn(usize, usize) + Sync),
+) -> Result<String, ExtractError> {
     let pages = page_count_with(tools.pdfinfo, pdf)?;
     let scratch = ScratchDir::new()?;
     let workers = std::thread::available_parallelism()
@@ -175,6 +188,7 @@ fn ocr_text_with(tools: &OcrTools, pdf: &Path) -> Result<String, ExtractError> {
     let single_threaded = workers > 1;
     let texts: Vec<Mutex<Option<String>>> = (0..pages).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
+    let read = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let error = Mutex::new(None);
     std::thread::scope(|scope| {
@@ -186,7 +200,10 @@ fn ocr_text_with(tools: &OcrTools, pdf: &Path) -> Result<String, ExtractError> {
                         break;
                     }
                     match ocr_page(tools, pdf, &scratch.0, index + 1, single_threaded) {
-                        Ok(text) => *texts[index].lock().unwrap() = Some(text),
+                        Ok(text) => {
+                            *texts[index].lock().unwrap() = Some(text);
+                            page_read(read.fetch_add(1, Ordering::Relaxed) + 1, pages);
+                        }
                         Err(e) => {
                             failed.store(true, Ordering::Relaxed);
                             error.lock().unwrap().get_or_insert(e);
@@ -746,7 +763,12 @@ pub(crate) mod tests {
         assert!(matches!(extract_text(&pdf), Err(ExtractError::Empty)));
         assert_eq!(page_count(&pdf).unwrap(), 1);
 
-        let text = ocr_text(&pdf).unwrap();
+        let read = Mutex::new(Vec::new());
+        let text = ocr_text_reporting(&pdf, &|page, pages| {
+            read.lock().unwrap().push((page, pages))
+        })
+        .unwrap();
+        assert_eq!(read.into_inner().unwrap(), [(1, 1)]);
         assert!(text.starts_with("Introduction"), "{text}");
         for words in ["pictures of text", "Optical character recognition"] {
             assert!(text.contains(words), "{words:?} in {text:?}");
@@ -773,7 +795,7 @@ pub(crate) mod tests {
             ..OcrTools::default()
         };
         assert!(matches!(
-            ocr_text_with(&tools, Path::new("paper.pdf")),
+            ocr_text_with(&tools, Path::new("paper.pdf"), &|_, _| {}),
             Err(ExtractError::OcrToolMissing("pdfinfo"))
         ));
 
@@ -798,7 +820,7 @@ pub(crate) mod tests {
                 "tesseract",
             ),
         ] {
-            let result = ocr_text_with(&tools, &pdf);
+            let result = ocr_text_with(&tools, &pdf, &|_, _| {});
             assert!(
                 matches!(result, Err(ExtractError::OcrToolMissing(t)) if t == tool),
                 "{tool}: {result:?}"
