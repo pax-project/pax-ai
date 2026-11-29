@@ -1197,9 +1197,9 @@ dependencies = [
 
 [[package]]
 name = "pax-core-papers"
-version = "3.3.1"
+version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd6d3c4570c8b760c2194c0d2f1439664422799434a0d4d944f7babc83452631"
+checksum = "54675f0fe2cd1280a3d9f70e3c2e4f9123c37e56c6a2272c4ca5a60d9c3d4a0c"
 dependencies = [
  "arxiv-tools",
  "chrono",
@@ -1526,6 +1526,7 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "unicode-general-category",
@@ -2091,6 +2092,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 
